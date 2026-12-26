@@ -32,27 +32,149 @@ class Msg:
 
 # ─── Agent 检测（支持环境变量覆盖安装位置） ─────────────────────────────────────
 
-def _cfg(agent: str, default_rel: list[str]) -> str:
-    """优先读环境变量，否则用默认相对路径"""
-    env_map = {
-        "claude": "CLAUDE_CONFIG_DIR",
-        "codex": "CODEX_HOME",
-        "openclaw": "OPENCLAW_STATE_DIR",
-        "qclaw": "QCLAW_CONFIG_DIR",
-        "gemini": "GEMINI_CONFIG_DIR",
-        "workbuddy": "WORKBUDDY_CONFIG_DIR",
-        "opencode": "OPENCODE_CONFIG_DIR",
-        "mavis": "MAVIS_CONFIG_DIR",
+# ─── 跨平台路径解析（Windows / Linux / macOS / WSL） ──────────────────────────
+
+ENV_MAP = {
+    "claude": "CLAUDE_CONFIG_DIR",
+    "codex": "CODEX_HOME",
+    "openclaw": "OPENCLAW_STATE_DIR",
+    "qclaw": "QCLAW_CONFIG_DIR",
+    "gemini": "GEMINI_CONFIG_DIR",
+    "workbuddy": "WORKBUDDY_CONFIG_DIR",
+    "opencode": "OPENCODE_CONFIG_DIR",
+    "mavis": "MAVIS_CONFIG_DIR",
+}
+
+# 用户在 UI 里填的自定义路径、以及 detect 阶段选中的真实根目录
+CUSTOM_ROOTS: dict[str, str] = {}
+RESOLVED_ROOTS: dict[str, str] = {}
+
+
+def platform_info() -> dict:
+    """当前运行平台信息，用于排查「检测不到」"""
+    import platform as _pf
+    home = str(Path.home())
+    wsl = False
+    windows_homes: list[str] = []
+    if sys.platform.startswith("linux"):
+        try:
+            rel = _pf.uname().release.lower()
+            version = Path("/proc/version").read_text(errors="ignore").lower() if Path("/proc/version").exists() else ""
+            wsl = "microsoft" in rel or "wsl" in version
+        except Exception:
+            pass
+        if wsl:
+            for drive in ("c", "d", "e"):
+                users = Path(f"/mnt/{drive}/Users")
+                if users.is_dir():
+                    try:
+                        windows_homes += [str(d) for d in users.iterdir() if d.is_dir()
+                                          and not d.name.lower() in ("public", "default", "default user", "all users")]
+                    except Exception:
+                        pass
+    return {
+        "system": _pf.system(),
+        "platform": sys.platform,
+        "home": home,
+        "wsl": wsl,
+        "windows_homes": windows_homes[:8],
+        "xdg_config_home": os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"),
+        "xdg_data_home": os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"),
+        "user": os.environ.get("USER") or os.environ.get("USERNAME") or "",
+        "sudo_user": os.environ.get("SUDO_USER", ""),
     }
-    env = env_map.get(agent)
+
+
+def _home_bases() -> list[str]:
+    """可能存放 agent 数据的用户主目录（含 sudo / WSL 挂载的 Windows 家目录）"""
+    info = platform_info()
+    bases = [info["home"]]
+    if info["sudo_user"]:
+        for guess in (f"/home/{info['sudo_user']}", f"/Users/{info['sudo_user']}"):
+            if os.path.isdir(guess):
+                bases.append(guess)
+    bases += info["windows_homes"]
+    seen, out = set(), []
+    for b in bases:
+        b = str(b).rstrip("/\\")
+        if b and b not in seen and os.path.isdir(b):
+            seen.add(b)
+            out.append(b)
+    return out
+
+
+def _root_rels(name: str) -> list[str]:
+    """该 agent 在各平台/配置规范下相对主目录的常见位置"""
+    is_win = sys.platform == "win32"
+    is_mac = sys.platform == "darwin"
+    common = {
+        "claude":    [".claude", ".config/claude", ".config/Claude"],
+        "codex":     [".codex", ".config/codex"],
+        "openclaw":  [".openclaw", ".local/state/openclaw", ".config/openclaw"],
+        "qclaw":     [".qclaw", ".config/qclaw", ".local/share/qclaw"],
+        "gemini":    [".config/gemini", ".gemini"],
+        "workbuddy": [".workbuddy", ".config/WorkBuddy", ".config/workbuddy", ".local/share/WorkBuddy"],
+        "opencode":  [".local/share/opencode", ".config/opencode", ".opencode"],
+        "mavis":     [".mavis", ".config/mavis", ".local/share/mavis"],
+    }.get(name, [f".{name}", f".config/{name}"])
+    if is_mac:
+        common += [f"Library/Application Support/{name.capitalize()}",
+                   f"Library/Application Support/{name}"]
+    if is_win:
+        common += [f"AppData/Roaming/{name.capitalize()}", f"AppData/Local/{name.capitalize()}"]
+    return common
+
+
+def candidate_roots(name: str) -> list[str]:
+    """按优先级列出该 agent 所有可能的配置根目录（已去重）"""
+    c: list[str] = []
+    env = ENV_MAP.get(name)
+    if env and os.environ.get(env):
+        c.append(os.environ[env])
+    xcfg = platform_info()["xdg_config_home"]
+    xdata = platform_info()["xdg_data_home"]
+    for base in _home_bases():
+        for rel in _root_rels(name):
+            c.append(os.path.join(base, *rel.split("/")))
+    # XDG 显式指定时也单独探测一次
+    c.append(os.path.join(xcfg, name))
+    c.append(os.path.join(xdata, name))
+    seen, out = set(), []
+    for p in c:
+        p = str(p).rstrip("/\\")
+        key = p.lower().replace("\\", "/")
+        if p and key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def root_for(name: str) -> str:
+    """读写都通过这个函数取根目录，保证不会「读 Linux 路径、写 Windows 路径」"""
+    if CUSTOM_ROOTS.get(name):
+        return CUSTOM_ROOTS[name]
+    # detect_agents() 选出的「真正含对话数据」的根目录优先于环境变量
+    # （环境变量可能只是配置目录，未必有会话数据）
+    if RESOLVED_ROOTS.get(name):
+        return RESOLVED_ROOTS[name]
+    env = ENV_MAP.get(name)
     if env and os.environ.get(env):
         return os.environ[env]
-    return str(Path.home().joinpath(*default_rel))
+    cands = candidate_roots(name)
+    return cands[0] if cands else os.path.join(str(Path.home()), f".{name}")
+
+
+def set_custom_root(name: str, path: str):
+    path = (path or "").strip().rstrip("/\\")
+    if path and os.path.isdir(path):
+        CUSTOM_ROOTS[name] = path
+        RESOLVED_ROOTS[name] = path
+        return True
+    return False
+
 
 def build_sources(name: str, root: str) -> dict:
-    """根据给定「配置根目录」重建该 agent 的 sources 字典。
-    root 指各自的数据目录（如 Claude 的 .claude、WorkBuddy 的 .workbuddy）。
-    """
+    """根据给定「配置根目录」重建该 agent 的 sources 字典。"""
     root = root.rstrip("/\\")
     if name == "claude":
         return {
@@ -80,8 +202,8 @@ def build_sources(name: str, root: str) -> dict:
 
 
 def detect_agents():
-    """返回 [{name, display, exists, sources, env_var}] 列表
-    sources 现在是 dict: {key: path}
+    """返回 [{name, display, exists, sources, env_var, root, probed, root_exists}] 列表。
+    逐个探测候选根目录，取第一个真正含对话数据的位置。
     """
     checks = [
         ("claude",     "Claude Code",   "CLAUDE_CONFIG_DIR"),
@@ -96,31 +218,31 @@ def detect_agents():
 
     result = []
     for name, display, env_name in checks:
-        root = _cfg(name, _default_rel(name))
-        sources = build_sources(name, root)
-        exists = any(os.path.exists(p) for p in sources.values())
+        candidates = candidate_roots(name)
+        chosen = None
+        chosen_sources = {}
+        for cand in candidates:
+            src = build_sources(name, cand)
+            if any(os.path.exists(v) for v in src.values()):
+                chosen, chosen_sources = cand, src
+                break
+        if chosen is None:
+            # 目录存在但没有可读数据 → 仍暴露根目录，方便用户排查
+            chosen = next((c for c in candidates if os.path.isdir(c)), candidates[0] if candidates else "")
+            chosen_sources = build_sources(name, chosen)
+        if chosen:
+            RESOLVED_ROOTS[name] = chosen
         result.append({
             "name": name,
             "display": display,
-            "exists": exists,
+            "exists": any(os.path.exists(v) for v in chosen_sources.values()),
             "env_var": env_name,
-            "sources": sources,
+            "sources": chosen_sources,
+            "root": chosen,
+            "root_exists": os.path.isdir(chosen) if chosen else False,
+            "probed": candidates,
         })
     return result
-
-
-def _default_rel(name: str) -> list[str]:
-    """各 agent 默认相对家目录的路径（配置根目录）"""
-    return {
-        "claude":    [".claude"],
-        "codex":     [".codex"],
-        "openclaw":  [".openclaw"],
-        "qclaw":     [".qclaw"],
-        "gemini":    [".config", "gemini"],
-        "workbuddy": [".workbuddy"],
-        "opencode":  [".opencode"],
-        "mavis":     [".mavis"],
-    }.get(name, [f".{name}"])
 
 
 # ─── 读取器 ────────────────────────────────────────────────────────────────────
@@ -442,7 +564,7 @@ def read_all(agent: dict) -> list[Msg]:
 
 def write_claude(msgs: list[Msg]) -> dict:
     """Claude Code：新建一个 sync session 文件，并把 user 消息追加到 history.jsonl"""
-    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+    cfg_dir = root_for("claude")
     projects_dir = os.path.join(cfg_dir, "projects")
     if not msgs:
         return {"count": 0, "path": projects_dir, "reason": "无消息可写入"}
@@ -493,7 +615,7 @@ def write_claude(msgs: list[Msg]) -> dict:
 
 def write_codex(msgs: list[Msg]) -> dict:
     """新建一个 Codex session rollout 文件"""
-    cfg_dir = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
+    cfg_dir = root_for("codex")
     sessions_dir = os.path.join(cfg_dir, "sessions")
     if not msgs:
         return {"count": 0, "path": sessions_dir, "reason": "无消息可写入"}
@@ -537,7 +659,7 @@ def write_codex(msgs: list[Msg]) -> dict:
 
 def write_workbuddy(msgs: list[Msg]) -> dict:
     """WorkBuddy 真实对话在 workspace/sessions/<uuid>/，新建一个 sync-<ts>.jsonl"""
-    cfg_dir = os.environ.get("WORKBUDDY_CONFIG_DIR") or str(Path.home() / ".workbuddy")
+    cfg_dir = root_for("workbuddy")
     ws_dir = os.path.join(cfg_dir, "workspace", "sessions")
     if not msgs:
         return {"count": 0, "path": ws_dir, "reason": "无消息可写入"}
@@ -564,7 +686,7 @@ def write_workbuddy(msgs: list[Msg]) -> dict:
 
 def write_qclaw(msgs: list[Msg]) -> dict:
     """QClaw：在 .qclaw/agents/main/agent/sessions/ 下新建 jsonl"""
-    cfg_dir = os.environ.get("QCLAW_CONFIG_DIR") or str(Path.home() / ".qclaw")
+    cfg_dir = root_for("qclaw")
     agent_dir = os.path.join(cfg_dir, "agents", "main", "agent", "sessions")
     if not msgs:
         return {"count": 0, "path": agent_dir, "reason": "无消息可写入"}
@@ -590,25 +712,25 @@ def write_qclaw(msgs: list[Msg]) -> dict:
 
 def write_gemini(msgs: list[Msg]) -> dict:
     """Gemini CLI 暂不支持写入（仅读取）"""
-    return {"count": 0, "path": os.environ.get("GEMINI_CONFIG_DIR", str(Path.home() / ".config" / "gemini")),
+    return {"count": 0, "path": root_for("gemini"),
             "reason": "Gemini 仅支持读取"}
 
 
 def write_openclaw(msgs: list[Msg]) -> dict:
     """OpenClaw 数据库复杂，暂不支持写入"""
-    return {"count": 0, "path": os.environ.get("OPENCLAW_STATE_DIR", str(Path.home() / ".openclaw")),
+    return {"count": 0, "path": root_for("openclaw"),
             "reason": "OpenClaw 仅支持读取（SQLite）"}
 
 
 def write_opencode(msgs: list[Msg]) -> dict:
     """OpenCode 格式未知，暂不支持写入"""
-    return {"count": 0, "path": os.environ.get("OPENCODE_CONFIG_DIR", str(Path.home() / ".opencode")),
+    return {"count": 0, "path": root_for("opencode"),
             "reason": "OpenCode 暂不支持写入"}
 
 
 def write_mavis(msgs: list[Msg]) -> dict:
     """Mavis 格式未知，暂不支持写入"""
-    return {"count": 0, "path": os.environ.get("MAVIS_CONFIG_DIR", str(Path.home() / ".mavis")),
+    return {"count": 0, "path": root_for("mavis"),
             "reason": "Mavis 暂不支持写入"}
 
 

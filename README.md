@@ -62,7 +62,66 @@ python main.py
 > 自定义安装位置：在对应 Agent 卡片右侧文本框粘贴其配置目录的绝对路径即可（如
 > `C:\Users\你的用户名\.claude`）。网页版因浏览器安全限制无法弹出文件夹选择，需手动粘贴。
 
-## 五、工作原理
+## 五、跨平台路径检测（Linux / WSL / macOS）
+
+**关键点：后端跑在哪个系统，就只能看到哪个系统的文件。**
+在 WSL、Docker、云端实例里启动 `server.py`，它读的是那套文件系统，不会自动看到 Windows 侧
+`C:/Users/.../.claude` 的数据——这是"检测不到"最常见的原因。
+
+后端启动时会把平台信息（`HOME`、`XDG_CONFIG_HOME`、是否 WSL）和每个 Agent 的探测结果打印到
+控制台与页面日志，页面顶部也会显示当前平台；鼠标悬停在「✗ 未检测到」上可看到本次探测过的全部路径。
+
+### 自动探测的候选位置
+
+按优先级逐个探测，取**第一个真正含对话数据**的目录（环境变量也只是候选之一，不再无条件抢占）：
+
+| Agent | 常见位置 |
+|-------|----------|
+| Claude | `~/.claude`、`$XDG_CONFIG_HOME/claude`、`~/.config/Claude`(Desktop)、macOS `~/Library/Application Support/Claude`、Windows `%APPDATA%/Claude` |
+| Codex | `$CODEX_HOME`、`~/.codex`、`~/.config/codex` |
+| WorkBuddy | `$WORKBUDDY_CONFIG_DIR`、`~/.workbuddy`、`~/.config/WorkBuddy`、`~/.local/share/WorkBuddy` |
+| Gemini | `~/.config/gemini`、`~/.gemini` |
+| OpenCode | `~/.local/share/opencode`、`~/.config/opencode`、`~/.opencode` |
+| OpenClaw / QClaw / Mavis | `~/.<name>`、`~/.config/<name>`、`~/.local/state/<name>` |
+
+**WSL 特别处理**：检测到 WSL 后，会自动把 `/mnt/c/Users/<用户名>`（及 d/e 盘）加入探测基础目录，
+因此 WSL 里跑后端也能读到 Windows 侧安装的 Agent 数据，例如
+`/mnt/c/Users/liuliucomputer/.claude`。反过来，Windows 原生运行则读 `C:/Users/.../.claude`。
+
+### 检测不到时的三种解决方式
+
+1. **页面里填路径**（最省事）：在对应 Agent 卡片右侧粘贴配置目录的绝对路径后勾选。
+   读写都会走这个路径，不会出现"读 A 写 B"。
+   - Linux：`/home/你的用户名/.claude`
+   - WSL 读 Windows 侧：`/mnt/c/Users/你的用户名/.claude`
+   - macOS：`/Users/你的用户名/.claude`
+   - Windows：`C:/Users/你的用户名/.claude`
+2. **环境变量覆盖**（启动后端前设置）：
+
+   | Agent | 变量 |
+   |-------|------|
+   | Claude | `CLAUDE_CONFIG_DIR` |
+   | Codex | `CODEX_HOME` |
+   | WorkBuddy | `WORKBUDDY_CONFIG_DIR` |
+   | OpenClaw | `OPENCLAW_STATE_DIR` |
+   | QClaw | `QCLAW_CONFIG_DIR` |
+   | Gemini | `GEMINI_CONFIG_DIR` |
+   | OpenCode | `OPENCODE_CONFIG_DIR` |
+   | Mavis | `MAVIS_CONFIG_DIR` |
+
+   ```bash
+   CLAUDE_CONFIG_DIR=/home/me/.config/claude python server.py
+   ```
+3. **检查是不是跑错了用户**：`sudo python server.py` 会让 `HOME` 变成 `/root`，
+   从而找不到你自己的 Agent 目录。请用普通用户运行（后端会尝试回退到 `$SUDO_USER` 的家目录）。
+
+### 命令行自查
+
+```bash
+python -c "import engine; print(engine.platform_info()); [print(a['name'], a['exists'], a['root']) for a in engine.detect_agents()]"
+```
+
+## 六、工作原理
 
 选中多个 Agent 后，后端会：
 1. 读取每个选中 Agent 的新对话记录（统一为 `{role, text, ts}`）
@@ -84,7 +143,7 @@ agent-sync/
 └── requirements.txt     # 桌面版打包依赖
 ```
 
-## 六、维护者：如何把代码推送到 GitHub（离线 bundle 方式）
+## 七、维护者：如何把代码推送到 GitHub（离线 bundle 方式）
 
 仓库已上线：https://github.com/liuliucomputer/agent-sync （公开，分支 `master`）。
 网络可达且 `gh` 已登录时，日常更新直接 `git push` 即可。

@@ -28,6 +28,7 @@ sys.path.insert(0, ROOT)
 
 from engine import (  # noqa: E402
     detect_agents, read_all, write_to_agent, SyncEngine, build_sources,
+    platform_info, set_custom_root,
 )
 
 # ─── 访问 ID（后端生成，浏览器输入验证后才可进入） ────────────────────────────
@@ -112,7 +113,9 @@ def _apply_custom_paths():
             log(f"⚠ {name} 自定义路径不存在: {path}", "warn")
             continue
         agent["sources"] = build_sources(name, path)
+        agent["root"] = path
         agent["exists"] = True
+        set_custom_root(name, path)   # 写入也走同一路径，避免读写不一致
         log(f"✓ 已应用 {name} 自定义路径: {path}", "info")
 
 
@@ -142,7 +145,7 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         p = urlparse(self.path)
         if p.path == "/api/agents":
-            self._send_json({"agents": detect_agents()})
+            self._send_json({"agents": detect_agents(), "platform": platform_info()})
         elif p.path == "/api/status":
             self._send_json({
                 "running": _running,
@@ -173,7 +176,7 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if p.path == "/api/refresh":
             _agents_snapshot = detect_agents()
-            self._send_json({"agents": _agents_snapshot})
+            self._send_json({"agents": _agents_snapshot, "platform": platform_info()})
             return
         if p.path == "/api/start":
             body = self._read_body()
@@ -266,8 +269,20 @@ def main():
     parser.add_argument("--host", default="0.0.0.0")
     args = parser.parse_args()
 
+    global _agents_snapshot
     _agents_snapshot = detect_agents()
+    info = platform_info()
+    tag = "Linux/WSL" if info["wsl"] else info["system"]
     log("Agent Sync 网页版已启动，等待前端连接", "success")
+    log(f"平台: {tag} | HOME={info['home']} | XDG_CONFIG_HOME={info['xdg_config_home']}", "info")
+    if info["wsl"] and info["windows_homes"]:
+        log(f"WSL 已识别 Windows 家目录: {', '.join(info['windows_homes'][:3])}", "info")
+    for a in _agents_snapshot:
+        state = "✓" if a["exists"] else "✗"
+        log(f"  探测 {state} {a['name']}: {a.get('root','')}", "info" if a["exists"] else "warn")
+    missing = [a["name"] for a in _agents_snapshot if not a["exists"]]
+    if missing:
+        log(f"未检测到: {', '.join(missing)}（可在卡片里填自定义路径或用环境变量覆盖）", "warn")
     log(f"访问 ID：{ACCESS_ID}（浏览器输入即可进入，详见页面提示）", "info")
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
