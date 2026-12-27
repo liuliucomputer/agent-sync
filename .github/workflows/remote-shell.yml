@@ -2,19 +2,42 @@ name: remote-shell
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+  issues: write
+
 jobs:
   shell:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: system-info
+      - name: report-session
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -u
           echo "=== SYSTEM ==="
-          uname -a
-          nproc
-          free -h
-          df -h /
-          lsb_release -a 2>/dev/null || cat /etc/os-release | head -3
-      - name: sshx-session
-        run: |
-          curl -sSf https://sshx.io/get | sh -s run
+          uname -a; nproc; free -h; df -h /; cat /etc/os-release | head -3
+
+          (curl -sSf https://sshx.io/get | sh -s run) > /tmp/sshx.log 2>&1 &
+
+          LINK=""
+          for i in $(seq 1 45); do
+            sleep 2
+            LINK=$(grep -oE 'https://sshx\.io/s/[A-Za-z0-9]+' /tmp/sshx.log | head -1 || true)
+            if [ -n "$LINK" ]; then break; fi
+          done
+
+          echo "=== SSHX LOG ==="
+          cat /tmp/sshx.log || true
+          echo "=== LINK: [$LINK]"
+
+          BODY=$(printf '**远程终端已就绪（有效期最长 6 小时）**\n\n打开：%s\n\n机器：Ubuntu / 2 vCPU / 7 GB RAM / 14 GB SSD\n\n用完后可在 Actions 页面取消该任务。' "${LINK:-未取到链接，请看日志}")
+          curl -s -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/issues/1/comments" \
+            -d "$(jq -n --arg b "$BODY" '{body:$b}')" > /dev/null
+
+          echo "=== posted to issue ==="
+          sleep 350000 || true
