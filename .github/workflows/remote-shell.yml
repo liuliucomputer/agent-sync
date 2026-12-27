@@ -22,22 +22,28 @@ jobs:
           (curl -sSf https://sshx.io/get | sh -s run) > /tmp/sshx.log 2>&1 &
 
           LINK=""
-          for i in $(seq 1 45); do
+          for i in $(seq 1 60); do
             sleep 2
-            LINK=$(grep -oE 'https://sshx\.io/s/[A-Za-z0-9]+' /tmp/sshx.log | head -1 || true)
+            LINK=$(sed -e 's/\x1b\[[0-9;]*m//g' /tmp/sshx.log 2>/dev/null | grep -oE 'https://sshx\.io/s/[^[:space:]]+' | head -1 || true)
             if [ -n "$LINK" ]; then break; fi
           done
 
-          echo "=== SSHX LOG ==="
-          cat /tmp/sshx.log || true
+          CLEAN=$(sed -e 's/\x1b\[[0-9;]*m//g' /tmp/sshx.log 2>/dev/null | head -40)
+          echo "=== RAW LOG ==="
+          echo "$CLEAN"
           echo "=== LINK: [$LINK]"
 
-          BODY=$(printf '**远程终端已就绪（有效期最长 6 小时）**\n\n打开：%s\n\n机器：Ubuntu / 2 vCPU / 7 GB RAM / 14 GB SSD\n\n用完后可在 Actions 页面取消该任务。' "${LINK:-未取到链接，请看日志}")
+          if [ -z "$LINK" ]; then
+            BODY=$(printf '没抓到链接，原始日志如下：\n\n```\n%s\n```' "$CLEAN")
+          else
+            BODY=$(printf '**远程终端已就绪（最长 6 小时）**\n\n%s\n\n机器：Ubuntu / 2 vCPU / 7 GB RAM / 14 GB SSD\n\n原始日志：\n```\n%s\n```' "$LINK" "$CLEAN")
+          fi
+
+          jq -n --arg b "$BODY" '{body:$b}' > /tmp/payload.json
           curl -s -X POST \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/issues/1/comments" \
-            -d "$(jq -n --arg b "$BODY" '{body:$b}')" > /dev/null
-
-          echo "=== posted to issue ==="
-          sleep 350000 || true
+            --data @/tmp/payload.json > /dev/null
+          echo "=== posted ==="
+          sleep 348000 || true
