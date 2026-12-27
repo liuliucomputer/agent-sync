@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: report-session
+      - name: start-tmate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -19,31 +19,26 @@ jobs:
           echo "=== SYSTEM ==="
           uname -a; nproc; free -h; df -h /; cat /etc/os-release | head -3
 
-          (curl -sSf https://sshx.io/get | sh -s run) > /tmp/sshx.log 2>&1 &
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tmate > /dev/null 2>&1
 
-          LINK=""
-          for i in $(seq 1 60); do
-            sleep 2
-            LINK=$(sed -e 's/\x1b\[[0-9;]*m//g' /tmp/sshx.log 2>/dev/null | grep -oE 'https://sshx\.io/s/[^[:space:]]+' | head -1 || true)
-            if [ -n "$LINK" ]; then break; fi
-          done
+          tmate -S /tmp/tmate.sock new-session -d
+          tmate -S /tmp/tmate.sock wait tmate-ready
 
-          CLEAN=$(sed -e 's/\x1b\[[0-9;]*m//g' /tmp/sshx.log 2>/dev/null | head -40)
-          echo "=== RAW LOG ==="
-          echo "$CLEAN"
-          echo "=== LINK: [$LINK]"
+          SSH=$(tmate -S /tmp/tmate.sock display -p '#{tmate_ssh}' || true)
+          WEB=$(tmate -S /tmp/tmate.sock display -p '#{tmate_web}' || true)
 
-          if [ -z "$LINK" ]; then
-            BODY=$(printf '没抓到链接，原始日志如下：\n\n```\n%s\n```' "$CLEAN")
-          else
-            BODY=$(printf '**远程终端已就绪（最长 6 小时）**\n\n%s\n\n机器：Ubuntu / 2 vCPU / 7 GB RAM / 14 GB SSD\n\n原始日志：\n```\n%s\n```' "$LINK" "$CLEAN")
-          fi
+          echo "SSH=[$SSH]"
+          echo "WEB=[$WEB]"
 
-          jq -n --arg b "$BODY" '{body:$b}' > /tmp/payload.json
+          BODY=$(printf '**方式一 · SSH（推荐，任意终端）**\n```\n%s\n```\n\n**方式二 · 浏览器终端**\n%s\n\n---\nUbuntu / 2 vCPU / 7 GB RAM / 14 GB SSD · 最长 6 小时\n\n用完在 Actions 页面取消任务即可关机。' "${SSH:-获取失败}" "${WEB:-获取失败}")
+
+          jq -n --arg b "$BODY" '{body:$b}' > /tmp/p.json
           curl -s -X POST \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/issues/1/comments" \
-            --data @/tmp/payload.json > /dev/null
+            --data @/tmp/p.json > /dev/null
           echo "=== posted ==="
+
           sleep 348000 || true
